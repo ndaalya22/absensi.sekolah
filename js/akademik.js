@@ -740,7 +740,7 @@ const PengampuMapel = () => {
   );
 };
 
-const InputNilai = () => {
+const InputNilaiSiswa = () => {
   const sekolah = useSekolah();
   const DB = useDB();
   const [proses, jalankan] = useAksi();
@@ -1230,11 +1230,11 @@ const Leger = () => {
   return (
     <div className="space-y-4">
       <div className="flex gap-1 no-print border-b border-gray-300">
-        {[['kelas', 'Riwayat per Kelas', 'fa-clipboard-list'], ['lulusan', 'Rekap Nilai Lulusan (Kelas 1–6)', 'fa-graduation-cap']].map(([k, label, ikon]) => (
+        {[['rombel', 'Leger per Rombel (PDF)', 'fa-file-pdf'], ['kelas', 'Riwayat per Kelas', 'fa-clipboard-list'], ['lulusan', 'Rekap Nilai Lulusan (Kelas 1–6)', 'fa-graduation-cap']].map(([k, label, ikon]) => (
           <button key={k} onClick={() => setMode(k)} className={`px-4 py-2 text-sm font-bold rounded-t-lg border border-b-0 ${mode === k ? 'bg-white text-green-700 border-gray-300' : 'bg-gray-200 text-gray-500 hover:bg-gray-100'}`}><i className={`fas ${ikon} mr-2`}></i>{label}</button>
         ))}
       </div>
-      {mode === 'kelas' ? <LegerPerKelas /> : <LegerRekapLulusan />}
+      {mode === 'rombel' ? <LegerRombel /> : mode === 'kelas' ? <LegerPerKelas /> : <LegerRekapLulusan />}
     </div>
   );
 };
@@ -1623,6 +1623,300 @@ const ArsipLulusan = () => {
         </div>
       )}
 
+    </div>
+  );
+};
+
+// ===========================================================================
+//  INPUT NILAI MASSAL per ROMBEL + LEGER per ROMBEL (unduh PDF / cetak)
+// ===========================================================================
+const SINGKATAN_MAPEL = {
+  'Pendidikan Agama Islam dan Budi Pekerti': 'PAI & BP', 'Pendidikan Pancasila dan Kewarganegaraan': 'PPKn', 'Bahasa Indonesia': 'B. Indonesia',
+  'Matematika (Umum)': 'Matematika', 'Ilmu Pengetahuan Alam dan Sosial (IPAS)': 'IPAS', 'Pendidikan Jasmani, Olahraga, dan Kesehatan': 'PJOK',
+  'Seni Budaya': 'Seni Budaya', 'Bahasa Inggris': 'B. Inggris', 'Muatan Lokal Bahasa Daerah (Sunda)': 'B. Sunda'
+};
+const singkatMapel = (n) => {
+  if (SINGKATAN_MAPEL[n]) return SINGKATAN_MAPEL[n];
+  const k = /\(([^)]+)\)/.exec(n); if (k && /^[A-Z]{2,8}$/.test(k[1])) return k[1];
+  const w = String(n).replace(/\(.*?\)/g, '').trim().split(/\s+/);
+  return String(n).length <= 14 ? String(n) : (w.length >= 3 ? w.map((x) => x[0].toUpperCase()).join('') : w.slice(0, 2).join(' '));
+};
+
+// Susun leger satu rombel untuk satu periode: nilai tiap siswa × mapel, jumlah, rata-rata, peringkat
+const susunLegerRombel = (DB, kelas, periode) => {
+  const mapel = [...DB.rows('Mapel')].sort((a, b) => a.urutan - b.urutan);
+  const peta = {};
+  DB.rows('Nilai_Rapor').forEach((n) => { if (n.periode === periode) peta[n.nisn + '|' + n.mapel] = n.nilai; });
+  const siswa = DB.rows('Siswa').filter((s) => s.kelas === kelas).sort((a, b) => String(a.nama).localeCompare(String(b.nama)));
+  const baris = siswa.map((s) => {
+    const nilai = mapel.map((m) => { const v = peta[s.nisn + '|' + m.nama]; return (v === undefined || v === '' || v === null || isNaN(Number(v))) ? null : Number(v); });
+    const ada = nilai.filter((v) => v !== null);
+    const jumlah = ada.reduce((t, v) => t + v, 0);
+    return { nisn: s.nisn, nama: s.nama, nilai, jumlah: ada.length ? jumlah : null, rata: ada.length ? Math.round((jumlah / ada.length) * 100) / 100 : null };
+  });
+  const urut = baris.filter((b) => b.rata !== null).map((b) => b.rata).sort((a, b) => b - a);
+  baris.forEach((b, i) => { b.no = i + 1; b.rank = b.rata === null ? null : urut.indexOf(b.rata) + 1; });
+  return { mapel, baris };
+};
+
+let _pustakaPDF = null;
+const muatPustakaPDF = () => {
+  if (!_pustakaPDF) {
+    _pustakaPDF = muatSkripLuar('https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js', () => window.jspdf)
+      .then(() => muatSkripLuar('https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js', () => window.jspdf && window.jspdf.jsPDF && window.jspdf.jsPDF.API && window.jspdf.jsPDF.API.autoTable))
+      .catch(() => { _pustakaPDF = null; throw new Error('Pustaka PDF gagal dimuat. Periksa koneksi internet lalu coba lagi.'); });
+  }
+  return _pustakaPDF;
+};
+
+// Satu berkas PDF (F4 lanskap); tiap rombel pada halaman tersendiri
+const unduhLegerPDF = async (DB, sekolah, daftarKelas, periode) => {
+  await muatPustakaPDF();
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: [330, 215] });
+  const L = 330, T = 215;
+  let adaHalaman = false;
+  daftarKelas.forEach((kls) => {
+    const { mapel, baris } = susunLegerRombel(DB, kls, periode);
+    if (!baris.length) return;
+    if (adaHalaman) doc.addPage();
+    adaHalaman = true;
+    const rombel = DB.rows('Rombel').find((r) => r.kelas === kls) || {};
+    doc.setFont('helvetica', 'bold'); doc.setFontSize(13); doc.text(String(sekolah.namaSekolah || '').toUpperCase(), L / 2, 14, { align: 'center' });
+    doc.setFontSize(11); doc.text('LEGER NILAI', L / 2, 20, { align: 'center' });
+    doc.setFont('helvetica', 'normal'); doc.setFontSize(9);
+    doc.text(`Kelas: ${kls}`, 12, 28); doc.text(`Periode: ${periode}`, 12, 33);
+    doc.text(`Tahun Ajaran: ${sekolah.tahunAjaran || '-'}`, L - 12, 28, { align: 'right' }); doc.text(`Wali Kelas: ${rombel.wali || '-'}`, L - 12, 33, { align: 'right' });
+    const head = [['No', 'NISN', 'Nama Siswa', ...mapel.map((m) => singkatMapel(m.nama)), 'Jumlah', 'Rata-rata', 'Rank']];
+    const body = baris.map((b) => [b.no, b.nisn, b.nama, ...b.nilai.map((v) => (v === null ? '-' : v)), b.jumlah === null ? '-' : b.jumlah, b.rata === null ? '-' : String(b.rata).replace('.', ','), b.rank === null ? '-' : b.rank]);
+    const kolomMapel = {}; for (let i = 0; i < mapel.length + 5; i++) kolomMapel[i + 3] = { halign: 'center' };
+    doc.autoTable({
+      head, body, startY: 37, theme: 'grid', margin: { left: 10, right: 10 },
+      styles: { fontSize: 7.5, cellPadding: 1.2, lineColor: [0, 0, 0], lineWidth: 0.1, textColor: 0, valign: 'middle' },
+      headStyles: { fillColor: [226, 232, 240], textColor: 0, halign: 'center', fontStyle: 'bold' },
+      columnStyles: { 0: { halign: 'center', cellWidth: 9 }, 1: { cellWidth: 24 }, 2: { cellWidth: 62 }, ...kolomMapel }
+    });
+    let y = doc.lastAutoTable.finalY + 5;
+    doc.setFontSize(7); doc.setTextColor(80);
+    const legenda = mapel.map((m) => `${singkatMapel(m.nama)} = ${m.nama}`).join('   ·   ');
+    const bar = doc.splitTextToSize('Keterangan: ' + legenda, L - 20);
+    doc.text(bar, 10, y); y += bar.length * 3.2 + 4;
+    doc.setTextColor(0); doc.setFontSize(9);
+    if (y > T - 38) { doc.addPage(); y = 20; }
+    const tgl = `${sekolah.kota || ''}, ${tanggalHariIni()}`;
+    doc.text('Mengetahui,', 60, y); doc.text(tgl, L - 70, y);
+    doc.text('Kepala Sekolah', 60, y + 4.5); doc.text('Wali Kelas', L - 70, y + 4.5);
+    doc.setFont('helvetica', 'bold');
+    doc.text(String(sekolah.kepsek || ''), 60, y + 24); doc.text(String(rombel.wali || ''), L - 70, y + 24);
+    doc.setFont('helvetica', 'normal');
+  });
+  if (!adaHalaman) throw new Error('Tidak ada siswa pada rombel yang dipilih.');
+  doc.save(`Leger_${daftarKelas.length === 1 ? String(daftarKelas[0]).replace(/[^A-Za-z0-9]+/g, '_') : 'Semua_Rombel'}_${String(periode).replace(/[^A-Za-z0-9]+/g, '_')}.pdf`);
+};
+
+const LegerRombel = () => {
+  const DB = useDB();
+  const sekolah = useSekolah();
+  const [proses, jalankan] = useAksi();
+  const rombelList = DB.rows('Rombel');
+  const [kelas, setKelas] = useState(rombelList[0] ? rombelList[0].kelas : '');
+  const [periode, setPeriode] = useState(PERIODE_NILAI[1]);
+  const { mapel, baris } = useMemo(() => susunLegerRombel(DB, kelas, periode), [kelas, periode, DB.rows('Siswa'), DB.rows('Nilai_Rapor'), DB.rows('Mapel')]);
+  const rombel = rombelList.find((r) => r.kelas === kelas) || {};
+  return (
+    <div className="bg-white p-6 rounded-lg shadow-sm border space-y-4">
+      <style>{`@media print { @page { size: 330mm 215mm landscape; margin: 8mm; } }`}</style>
+      <div className="flex flex-wrap justify-between items-center gap-3 border-b pb-4 no-print">
+        <h3 className="font-bold text-gray-700">Leger Nilai per Rombel</h3>
+        <div className="flex flex-wrap gap-2 items-center">
+          <select value={kelas} onChange={(e) => setKelas(e.target.value)} className="border p-2 rounded text-sm bg-white">{rombelList.map((r) => <option key={r.id} value={r.kelas}>{r.kelas}</option>)}</select>
+          <select value={periode} onChange={(e) => setPeriode(e.target.value)} className="border p-2 rounded text-sm bg-white">{PERIODE_NILAI.map((p) => <option key={p}>{p}</option>)}</select>
+          <button disabled={proses || !baris.length} onClick={() => jalankan(async () => { await unduhLegerPDF(DB, sekolah, [kelas], periode); showAlert('Leger PDF berhasil diunduh.'); })} className="bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white px-4 py-2 rounded font-bold text-sm"><i className="fas fa-file-pdf mr-1"></i> Unduh PDF</button>
+          <button disabled={proses || !rombelList.length} onClick={() => jalankan(async () => { await unduhLegerPDF(DB, sekolah, rombelList.map((r) => r.kelas), periode); showAlert('Leger semua rombel berhasil diunduh.'); })} className="bg-white border border-red-600 text-red-700 hover:bg-red-50 disabled:opacity-50 px-4 py-2 rounded font-bold text-sm"><i className="fas fa-file-pdf mr-1"></i> PDF Semua Rombel</button>
+          <button disabled={!baris.length} onClick={() => window.print()} className="bg-blue-600 disabled:opacity-50 text-white px-4 py-2 rounded font-bold text-sm"><i className="fas fa-print"></i> Cetak</button>
+        </div>
+      </div>
+      {!baris.length ? <KosongInfo teks="Rombel ini belum memiliki siswa. Atur kelas siswa di menu Data Siswa." /> : (
+        <div id="printable-a4-area" className="bg-white text-black">
+          <div className="text-center mb-3">
+            <h2 className="font-bold uppercase">{sekolah.namaSekolah}</h2>
+            <h3 className="font-bold text-sm">LEGER NILAI</h3>
+          </div>
+          <div className="flex justify-between text-xs mb-2"><span>Kelas: <b>{kelas}</b><br />Periode: <b>{periode}</b></span><span className="text-right">Tahun Ajaran: <b>{sekolah.tahunAjaran}</b><br />Wali Kelas: <b>{rombel.wali || '-'}</b></span></div>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse border border-black text-[11px] text-center">
+              <thead className="bg-gray-200"><tr>
+                <th className="border border-black p-1">No</th><th className="border border-black p-1">NISN</th><th className="border border-black p-1 text-left">Nama Siswa</th>
+                {mapel.map((m) => <th key={m.id} className="border border-black p-1" title={m.nama}>{singkatMapel(m.nama)}</th>)}
+                <th className="border border-black p-1">Jumlah</th><th className="border border-black p-1">Rata-rata</th><th className="border border-black p-1">Rank</th>
+              </tr></thead>
+              <tbody>
+                {baris.map((b) => (
+                  <tr key={b.nisn}>
+                    <td className="border border-black p-1">{b.no}</td><td className="border border-black p-1">{b.nisn}</td><td className="border border-black p-1 text-left whitespace-nowrap">{b.nama}</td>
+                    {b.nilai.map((v, i) => <td key={i} className="border border-black p-1">{v === null ? '-' : v}</td>)}
+                    <td className="border border-black p-1">{b.jumlah === null ? '-' : b.jumlah}</td><td className="border border-black p-1 font-semibold">{b.rata === null ? '-' : b.rata}</td><td className="border border-black p-1">{b.rank === null ? '-' : b.rank}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[10px] text-gray-600 mt-2">Keterangan: {mapel.map((m) => `${singkatMapel(m.nama)} = ${m.nama}`).join(' · ')}</p>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const InputNilaiMassal = () => {
+  const DB = useDB();
+  const [proses, jalankan] = useAksi();
+  const rombelList = DB.rows('Rombel');
+  const siswaAll = DB.rows('Siswa');
+  const nilaiRows = DB.rows('Nilai_Rapor');
+  const cptpRows = DB.rows('CP_TP');
+  const mapelSemua = [...DB.rows('Mapel')].sort((a, b) => a.urutan - b.urutan);
+  const kelasOptions = rombelList.map((r) => r.kelas);
+  const [kelas, setKelas] = useState(kelasOptions[0] || '');
+  const [periode, setPeriode] = useState(PERIODE_NILAI[0]);
+  // Guru mapel: pada rombel yang bukan kelas walinya hanya kolom mapel yang diampu
+  const rombelAktif = rombelList.find((r) => r.kelas === kelas);
+  const pengampuSaja = DB.user.role === 'guru' && !!rombelAktif && rombelAktif.wali !== DB.user.guru;
+  const diampu = DB.rows('Pengampu_Mapel').filter((b) => b.kelas === kelas).map((b) => b.mapel);
+  const mapelList = pengampuSaja ? mapelSemua.filter((m) => diampu.includes(m.nama)) : mapelSemua;
+  const siswa = useMemo(() => siswaAll.filter((s) => s.kelas === kelas).sort((a, b) => String(a.nama).localeCompare(String(b.nama))), [siswaAll, kelas]);
+  const [sel, setSel] = useState({});
+  const [asli, setAsli] = useState({});
+  const [progres, setProgres] = useState(null);
+  const kunci = (nisn, mapel) => nisn + '|' + mapel;
+
+  useEffect(() => {
+    const peta = {};
+    nilaiRows.forEach((n) => { if (n.periode === periode) peta[n.nisn + '|' + n.mapel] = n; });
+    const m = {};
+    siswa.forEach((s) => mapelList.forEach((mp) => { const ada = peta[kunci(s.nisn, mp.nama)]; m[kunci(s.nisn, mp.nama)] = ada && ada.nilai !== '' && ada.nilai !== null && ada.nilai !== undefined ? String(ada.nilai) : ''; }));
+    setSel(m); setAsli(m);
+  }, [kelas, periode, siswa, nilaiRows, mapelList.map((m) => m.id).join(',')]);
+
+  const ubahSel = (nisn, mapel, v) => setSel((s) => ({ ...s, [kunci(nisn, mapel)]: v.replace(',', '.') }));
+  const fokus = (r, c) => { const el = document.getElementById(`nm-${r}-${c}`); if (el) { el.focus(); el.select(); } };
+  const tekan = (e, r, c) => {
+    if (e.key === 'Enter' || e.key === 'ArrowDown') { e.preventDefault(); fokus(r + 1, c); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); fokus(r - 1, c); }
+    else if (e.key === 'ArrowRight' && e.target.selectionStart === String(e.target.value).length) { fokus(r, c + 1); }
+    else if (e.key === 'ArrowLeft' && e.target.selectionStart === 0) { fokus(r, c - 1); }
+  };
+  // Tempel dari Excel/Sheets: blok angka diisikan mulai dari sel yang aktif
+  const tempel = (e, r, c) => {
+    const teks = (e.clipboardData || window.clipboardData).getData('text');
+    if (!/[\t\n]/.test(teks.trim())) return;
+    e.preventDefault();
+    const baru = {};
+    teks.replace(/\r/g, '').split('\n').filter((x) => x !== '').forEach((baris, i) => baris.split('\t').forEach((sel_, j) => {
+      const s = siswa[r + i], m = mapelList[c + j];
+      if (s && m) baru[kunci(s.nisn, m.nama)] = sel_.trim().replace(',', '.');
+    }));
+    setSel((s) => ({ ...s, ...baru }));
+    showAlert('Data tempelan diisikan. Periksa lalu tekan Simpan Semua.', 'info');
+  };
+  const isiKolom = (mapel) => {
+    const v = window.prompt(`Isi semua siswa kosong pada ${mapel} dengan nilai:`, '');
+    if (v === null || v.trim() === '' || isNaN(Number(v.replace(',', '.'))) ) return;
+    const angka = String(Number(v.replace(',', '.')));
+    setSel((s) => { const b = { ...s }; siswa.forEach((st) => { if (b[kunci(st.nisn, mapel)] === '') b[kunci(st.nisn, mapel)] = angka; }); return b; });
+  };
+
+  const berubah = (s) => mapelList.some((m) => (sel[kunci(s.nisn, m.nama)] || '') !== (asli[kunci(s.nisn, m.nama)] || ''));
+  const daftarUbah = siswa.filter(berubah);
+  const salah = [];
+  siswa.forEach((s) => mapelList.forEach((m) => { const v = sel[kunci(s.nisn, m.nama)]; if (v !== undefined && v !== '' && (isNaN(Number(v)) || Number(v) < 0 || Number(v) > 100)) salah.push(`${s.nama} – ${singkatMapel(m.nama)}`); }));
+  const rataSiswa = (s) => { const a = mapelList.map((m) => sel[kunci(s.nisn, m.nama)]).filter((v) => v !== '' && v !== undefined && !isNaN(Number(v))).map(Number); return a.length ? Math.round((a.reduce((t, x) => t + x, 0) / a.length) * 10) / 10 : '-'; };
+  const rataKolom = (m) => { const a = siswa.map((s) => sel[kunci(s.nisn, m.nama)]).filter((v) => v !== '' && v !== undefined && !isNaN(Number(v))).map(Number); return a.length ? Math.round((a.reduce((t, x) => t + x, 0) / a.length) * 10) / 10 : '-'; };
+
+  const capaianUntuk = (s, m) => {
+    const ada = nilaiRows.find((x) => x.nisn === s.nisn && x.periode === periode && x.mapel === m.nama);
+    if (ada && ada.capaian) return ada.capaian;
+    const t = tingkatCPTP(kelas);
+    const tpAll = cptpRows.filter((c) => c.mapel === m.nama && (c.kelas === kelas || (t > 0 && tingkatCPTP(c.kelas) === t)) && (!c.periode || c.periode === periode));
+    const khusus = tpAll.filter((c) => c.periode);
+    return (khusus.length ? khusus : tpAll).map((c) => c.deskripsi).join(' ');
+  };
+
+  const simpanSemua = () => {
+    if (!daftarUbah.length) return showAlert('Tidak ada nilai yang berubah.', 'info');
+    if (salah.length) return showAlert('Nilai harus angka 0–100. Periksa: ' + salah.slice(0, 3).join('; ') + (salah.length > 3 ? ` dan ${salah.length - 3} lainnya` : ''), 'error');
+    jalankan(async () => {
+      const antrean = [...daftarUbah]; const total = antrean.length; let selesai = 0; const gagal = [];
+      setProgres({ selesai: 0, total });
+      const pekerja = async () => {
+        while (antrean.length) {
+          const s = antrean.shift();
+          const items = mapelList.filter((m) => (sel[kunci(s.nisn, m.nama)] || '') !== '').map((m) => ({ mapel: m.nama, nilai: Number(sel[kunci(s.nisn, m.nama)]), capaian: capaianUntuk(s, m) }));
+          try { if (items.length) await DB.simpanNilaiRapor({ nisn: s.nisn, nama: s.nama, kelas, periode, items }); } catch (e) { gagal.push(`${s.nama}: ${e.message}`); }
+          selesai++; setProgres({ selesai, total });
+        }
+      };
+      await Promise.all([pekerja(), pekerja(), pekerja()]);
+      setProgres(null);
+      if (gagal.length) showAlert(`${total - gagal.length} siswa tersimpan, ${gagal.length} gagal: ${gagal.slice(0, 2).join(' | ')}`, 'error');
+      else showAlert(`Nilai ${total} siswa (${kelas}, ${periode}) berhasil disimpan.`);
+    });
+  };
+
+  return (
+    <div className="bg-white p-4 md:p-6 rounded-lg shadow-sm border space-y-4">
+      <div className="flex flex-wrap justify-between items-center gap-3 border-b pb-4">
+        <div><h3 className="font-bold text-gray-700">Input Nilai Massal per Rombel</h3><p className="text-xs text-gray-500">Isi nilai seluruh siswa satu rombel sekaligus. Enter/panah untuk pindah sel; bisa menempel (Ctrl+V) blok angka dari Excel/Sheets.</p></div>
+        <div className="flex flex-wrap gap-2 items-center">
+          <select value={kelas} onChange={(e) => setKelas(e.target.value)} className="border p-2 rounded text-sm bg-white">{rombelList.map((r) => <option key={r.id} value={r.kelas}>{r.kelas}</option>)}</select>
+          <select value={periode} onChange={(e) => setPeriode(e.target.value)} className="border p-2 rounded text-sm bg-white">{PERIODE_NILAI.map((p) => <option key={p}>{p}</option>)}</select>
+          <button onClick={simpanSemua} disabled={proses || !daftarUbah.length} className="bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white px-5 py-2 rounded font-bold text-sm"><i className="fas fa-save mr-1"></i> Simpan Semua{daftarUbah.length ? ` (${daftarUbah.length} siswa)` : ''}</button>
+        </div>
+      </div>
+      {pengampuSaja && <div className="bg-blue-50 border border-blue-200 text-blue-800 text-xs rounded p-3"><i className="fas fa-chalkboard-teacher mr-1"></i>Anda guru mata pelajaran di rombel ini. Kolom yang tampil hanya: <b>{mapelList.map((m) => singkatMapel(m.nama)).join(', ') || '—'}</b>.</div>}
+      {progres && <div className="bg-green-50 border border-green-200 rounded p-3 text-sm"><div className="flex justify-between mb-1"><span>Menyimpan nilai…</span><span>{progres.selesai}/{progres.total}</span></div><div className="h-2 bg-green-100 rounded overflow-hidden"><div className="h-full bg-green-600 transition-all" style={{ width: `${(progres.selesai / progres.total) * 100}%` }}></div></div></div>}
+      {!siswa.length ? <KosongInfo teks="Rombel ini belum memiliki siswa." /> : !mapelList.length ? <KosongInfo teks="Tidak ada mata pelajaran yang dapat Anda isi pada rombel ini." /> : (
+        <div className="overflow-auto max-h-[70vh] border rounded">
+          <table className="min-w-full text-sm border-collapse">
+            <thead className="bg-gray-100 sticky top-0 z-10"><tr>
+              <th className="border p-2 w-10">No</th><th className="border p-2 text-left min-w-[200px] sticky left-0 bg-gray-100 z-20">Nama Siswa</th>
+              {mapelList.map((m) => <th key={m.id} className="border p-1 min-w-[84px]" title={m.nama}><div>{singkatMapel(m.nama)}</div><button onClick={() => isiKolom(m.nama)} className="text-[10px] text-green-700 hover:underline font-normal">isi kosong…</button></th>)}
+              <th className="border p-2 w-20">Rata-rata</th>
+            </tr></thead>
+            <tbody>
+              {siswa.map((s, r) => (
+                <tr key={s.nisn} className={berubah(s) ? 'bg-yellow-50' : ''}>
+                  <td className="border p-1 text-center text-gray-500">{r + 1}</td>
+                  <td className="border p-1.5 font-medium sticky left-0 bg-white whitespace-nowrap">{s.nama}</td>
+                  {mapelList.map((m, c) => {
+                    const v = sel[kunci(s.nisn, m.nama)] || '';
+                    const buruk = v !== '' && (isNaN(Number(v)) || Number(v) < 0 || Number(v) > 100);
+                    return <td key={m.id} className="border p-0"><input id={`nm-${r}-${c}`} value={v} inputMode="decimal" onChange={(e) => ubahSel(s.nisn, m.nama, e.target.value)} onKeyDown={(e) => tekan(e, r, c)} onPaste={(e) => tempel(e, r, c)} onFocus={(e) => e.target.select()} className={`w-full h-9 text-center outline-none focus:bg-green-50 focus:ring-2 focus:ring-green-500 ${buruk ? 'bg-red-100 text-red-700' : 'bg-transparent'}`} /></td>;
+                  })}
+                  <td className="border p-1 text-center font-semibold">{rataSiswa(s)}</td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot className="bg-gray-50 sticky bottom-0"><tr><td className="border p-1"></td><td className="border p-1.5 font-bold sticky left-0 bg-gray-50">Rata-rata kelas</td>{mapelList.map((m) => <td key={m.id} className="border p-1 text-center font-semibold">{rataKolom(m)}</td>)}<td className="border"></td></tr></tfoot>
+          </table>
+        </div>
+      )}
+      <p className="text-xs text-gray-500">Capaian per mata pelajaran terisi otomatis dari CP/TP (atau capaian yang sudah tersimpan). Mengosongkan sel tidak menghapus nilai yang sudah tersimpan. Data pendukung rapor (catatan wali, ekskul, absensi) tetap diisi lewat tab "Per Siswa".</p>
+    </div>
+  );
+};
+
+// Pembungkus menu Input Nilai: per siswa (bawaan) atau massal per rombel
+const InputNilai = () => {
+  const [mode, setMode] = useState('siswa');
+  return (
+    <div className="space-y-4">
+      <div className="flex gap-1 border-b border-gray-300 no-print">
+        {[['siswa', 'Per Siswa', 'fa-user-edit'], ['massal', 'Massal per Rombel', 'fa-table']].map(([k, l, ik]) => (
+          <button key={k} onClick={() => setMode(k)} className={`px-4 py-2 text-sm font-bold rounded-t-lg border border-b-0 ${mode === k ? 'bg-white text-green-700 border-gray-300' : 'bg-gray-200 text-gray-600 border-transparent hover:bg-gray-100'}`}><i className={`fas ${ik} mr-1.5`}></i>{l}</button>
+        ))}
+      </div>
+      {mode === 'siswa' ? <InputNilaiSiswa /> : <InputNilaiMassal />}
     </div>
   );
 };

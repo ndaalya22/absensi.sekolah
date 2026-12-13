@@ -35,6 +35,7 @@ const apiPanggil = async (aksi, payload = {}) => {
   } finally { clearTimeout(batas); }
   if (res && res.success) return res;
   const pesan = (res && res.message) || 'Terjadi kesalahan pada server.';
+  if (/is not defined/i.test(pesan)) throw new Error(pesan + ' — berkas backend di Apps Script belum lengkap. Buka alamat /exec di browser untuk melihat fungsi yang kurang.');
   if (/Sesi berakhir/i.test(pesan)) window.dispatchEvent(new Event('sim-logout'));   // token kedaluwarsa/dicabut → kembali ke login
   throw new Error(pesan);
 };
